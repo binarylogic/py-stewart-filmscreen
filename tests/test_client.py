@@ -120,3 +120,57 @@ async def test_client_rejects_invalid_preset_numbers() -> None:
 
     with pytest.raises(ValueError, match="preset_number must be between 1 and 24"):
         await client.store_preset(25)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["eof", "login", "write"])
+async def test_session_reconnects_without_reload(failure: str) -> None:
+    class FlakyTransport(FakeTransport):
+        sessions = 0
+
+        async def connect(self, timeout: float = 10.0) -> None:
+            assert not self._connected
+            await super().connect(timeout)
+            self.sessions += 1
+            if self.sessions == 1 and failure == "login":
+                raise TimeoutError
+
+        async def close(self) -> None:
+            self._connected = False
+
+        async def write_line(self, line: str) -> None:
+            if self.sessions == 1 and failure == "write":
+                raise BrokenPipeError
+            await super().write_line(line)
+            written.set()
+
+    transport = FlakyTransport()
+    written = asyncio.Event()
+    recovered = asyncio.Event()
+    client = StewartFilmscreenClient("localhost", "u", "p", transport=transport, reconnect_seconds=0.01)  # type: ignore[arg-type]
+    events: list[str] = []
+
+    def on_event(event: str) -> None:
+        events.append(event)
+        assert client.connected == (event == "connected")
+        if transport.sessions == 2 and event == "connected":
+            recovered.set()
+
+    client.register_connection_callback(on_event)
+    await client.start()
+    try:
+        if failure != "login":
+            await client.wait_authenticated(timeout=1)
+            if failure == "eof":
+                await transport.feed("__STOP__")  # writer still reports connected
+            else:
+                await client.move_up("1.1.1.MOTOR")
+        await asyncio.wait_for(recovered.wait(), 1)
+        await client.query_position("1.1.1.MOTOR")
+        await asyncio.wait_for(written.wait(), 1)
+        assert transport.writes == ["#1.1.1.MOTOR.POSITION=?;"]
+    finally:
+        await client.stop_client()
+    assert events == ["connected", "disconnected"] * (1 if failure == "login" else 2)
+    assert not client.connected
+    assert not transport.connected

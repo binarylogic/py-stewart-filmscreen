@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import socket
 from collections.abc import AsyncIterator
 
 from .const import PROMPT_CONNECTED, PROMPT_PASSWORD, PROMPT_USER
@@ -30,7 +32,15 @@ class StewartTelnetTransport:
         except Exception as err:  # noqa: BLE001
             raise ConnectionFailedError(str(err)) from err
 
-        await self._authenticate(timeout=timeout)
+        # Probe idle connections even when the controller sends no events.
+        sock = self._writer.get_extra_info("socket")
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+                for name, value in (("TCP_KEEPIDLE", 60), ("TCP_KEEPINTVL", 10), ("TCP_KEEPCNT", 3)):
+                    if (option := getattr(socket, name, None)) is not None:
+                        sock.setsockopt(socket.IPPROTO_TCP, option, value)
+        await asyncio.wait_for(self._authenticate(timeout=timeout), timeout=timeout)
 
     async def _authenticate(self, timeout: float) -> None:
         if self._reader is None or self._writer is None:
@@ -72,8 +82,10 @@ class StewartTelnetTransport:
             yield data.decode("utf-8", errors="ignore").strip()
 
     async def close(self) -> None:
-        if self._writer is not None:
-            self._writer.close()
-            await self._writer.wait_closed()
+        writer = self._writer
         self._reader = None
         self._writer = None
+        if writer is not None:
+            writer.close()
+            with contextlib.suppress(OSError, asyncio.TimeoutError):
+                await asyncio.wait_for(writer.wait_closed(), timeout=3)

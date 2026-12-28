@@ -24,7 +24,6 @@ from .const import (
     MOTOR_ALL,
     QUERY_POSITION,
 )
-from .exceptions import ConnectionFailedError
 from .models import ProtocolMessage
 from .protocol import build_command, build_query, parse_frame
 from .transport import StewartTelnetTransport
@@ -69,9 +68,7 @@ class StewartFilmscreenClient:
 
         self._authenticated = asyncio.Event()
         self._running = False
-        self._read_task: asyncio.Task[None] | None = None
         self._connect_task: asyncio.Task[None] | None = None
-        self._command_queue_task: asyncio.Task[None] | None = None
         self._command_queue: asyncio.Queue[str] = asyncio.Queue()
 
         self.state = RuntimeState()
@@ -80,7 +77,7 @@ class StewartFilmscreenClient:
 
     @property
     def connected(self) -> bool:
-        return self._transport.connected
+        return self._authenticated.is_set() and self._transport.connected
 
     def register_callback(self, callback: StateCallback) -> None:
         if callback not in self._callbacks:
@@ -103,58 +100,60 @@ class StewartFilmscreenClient:
             return
         self._running = True
         self._connect_task = asyncio.create_task(self._connection_loop())
-        self._command_queue_task = asyncio.create_task(self._command_loop())
 
     async def wait_authenticated(self, timeout: float | None = 10.0) -> None:
         await asyncio.wait_for(self._authenticated.wait(), timeout=timeout)
 
     async def stop_client(self) -> None:
         self._running = False
-        self._authenticated.clear()
-        for task in (self._connect_task, self._read_task, self._command_queue_task):
-            if task is not None:
-                task.cancel()
-        await self._transport.close()
+        if self._connect_task is not None:
+            self._connect_task.cancel()
+            await asyncio.gather(self._connect_task, return_exceptions=True)
+            self._connect_task = None
+        self._command_queue = asyncio.Queue()
 
     async def _connection_loop(self) -> None:
+        # A live writer alone does not imply a live session: the peer can
+        # half-close, or login can fail after TCP establishment.
         while self._running:
-            if self.connected:
-                await asyncio.sleep(0.25)
-                continue
             try:
                 await self._transport.connect()
                 self._authenticated.set()
                 await self._emit_connection("connected")
-                self._read_task = asyncio.create_task(self._read_loop())
+                await self._run_session()
             except Exception as err:  # noqa: BLE001
+                log.debug("Connection lost: %s", err)
+            finally:
+                authenticated = self._authenticated.is_set()
                 self._authenticated.clear()
-                log.debug("Connection failed: %s", err)
-                await asyncio.sleep(self._reconnect_seconds)
+                if authenticated:
+                    await self._emit_connection("disconnected")
+                await self._transport.close()
+            await asyncio.sleep(self._reconnect_seconds)
+
+    async def _run_session(self) -> None:
+        tasks = (asyncio.create_task(self._read_loop()), asyncio.create_task(self._command_loop()))
+        try:
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _read_loop(self) -> None:
-        try:
-            async for line in self._transport.iter_lines():
-                msg = parse_frame(line)
-                if msg is None:
-                    continue
+        async for line in self._transport.iter_lines():
+            msg = parse_frame(line)
+            if msg is not None:
                 self._apply_state(msg)
                 await self._emit(msg)
-        except Exception as err:  # noqa: BLE001
-            log.debug("Read loop stopped: %s", err)
-        finally:
-            self._authenticated.clear()
-            await self._emit_connection("disconnected")
 
     async def _command_loop(self) -> None:
         while self._running:
             cmd = await self._command_queue.get()
-            await self._authenticated.wait()
-            try:
-                await self._transport.write_line(cmd)
-            except ConnectionFailedError:
-                # Requeue and let reconnect loop recover.
-                await asyncio.sleep(self._reconnect_seconds)
-                await self._command_queue.put(cmd)
+            # Never replay an ambiguous motor command after a failed drain.
+            await asyncio.wait_for(self._transport.write_line(cmd), timeout=10)
             await asyncio.sleep(self._command_throttle_seconds)
 
     def _apply_state(self, msg: ProtocolMessage) -> None:
@@ -211,6 +210,4 @@ class StewartFilmscreenClient:
     def _validate_preset_number(self, preset_number: int) -> None:
         if MIN_PRESET_NUMBER <= preset_number <= MAX_PRESET_NUMBER:
             return
-        raise ValueError(
-            f"preset_number must be between {MIN_PRESET_NUMBER} and {MAX_PRESET_NUMBER}"
-        )
+        raise ValueError(f"preset_number must be between {MIN_PRESET_NUMBER} and {MAX_PRESET_NUMBER}")
