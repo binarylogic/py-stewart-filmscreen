@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.4](https://github.com/binarylogic/py-stewart-filmscreen/compare/v0.1.3...v0.1.4) (2026-12-28)
+
+
+### Bug Fixes
+
+* reconnect after half-close, login failure or stalled writes ([3bbf33e](https://github.com/binarylogic/py-stewart-filmscreen/commit/3bbf33ef37a11a5e475203448a881e601899abdb))
+
 ## [0.1.3](https://github.com/binarylogic/py-stewart-filmscreen/compare/v0.1.2...v0.1.3) (2026-04-12)
 
 
